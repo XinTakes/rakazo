@@ -10,6 +10,7 @@ import {
 } from "../../runs/turn/tool-step-calls.js";
 import { USE_TOOL } from "../../tools/builtin.tool-definition.js";
 import {
+  CODE_MODE_ACTIVITY,
   earlierImagesNote,
   imageNotKeptNote,
   REPLAYED_SCREENSHOT_LEAD,
@@ -36,7 +37,7 @@ export function toPiImages(images: AgentRunRequest["currentTurnImages"]) {
  * Bump when the shape of replayed history changes (roles, labels, tool steps, images), so runs
  * record which replay format they used. Part of the prompt version.
  */
-export const HISTORY_FORMAT_VERSION = 8;
+export const HISTORY_FORMAT_VERSION = 9;
 
 /**
  * Provider, api and model stamped on replayed own replies. None matches a real model, so Pi
@@ -220,6 +221,7 @@ function replayedToolReply(
       ...common,
     });
   let text = "";
+  let notedScript = false;
   let calls = 0;
   for (const segment of segments) {
     if ("text" in segment) {
@@ -229,17 +231,26 @@ function replayedToolReply(
     for (const step of segment.steps) {
       if (!shown.has(step)) continue;
       const note = typeof step.note === "string" ? step.note.trim() : "";
+      const direct = (step.calls ?? []).filter((call) => !call.viaCodeMode);
+      if (direct.length < step.count && !notedScript) {
+        text = [text, CODE_MODE_ACTIVITY].filter(Boolean).join("\n");
+        notedScript = true;
+      }
       const said = [
         text,
         note.length > REPLAYED_NOTE_MAX_CHARS ? `${note.slice(0, REPLAYED_NOTE_MAX_CHARS)}…` : note,
       ]
         .filter(Boolean)
         .join("\n\n");
+      if (!direct.length) {
+        text = said;
+        continue;
+      }
       text = "";
       const name = replayedToolName(step.tool!);
       // A tool reached through use_tool replays as the use_tool call the model makes for it.
       const viaUseTool = deferred.has(name);
-      const kept = (step.calls ?? []).slice(0, TOOL_STEP_CALLS_KEPT - calls);
+      const kept = direct.slice(0, TOOL_STEP_CALLS_KEPT - calls);
       const toolCalls: ToolCall[] = kept.map((call) => {
         const args = replayedArguments(call.arguments);
         return {
@@ -282,11 +293,71 @@ function replayedToolReply(
   return messages;
 }
 
+export function isTurnInterim(message: HistoryEntry, runId: string) {
+  return message.turn?.runId === runId && message.turn.kind !== "reply";
+}
+
+/** Match every represented ID exactly once without crossing an unrelated message. */
+function matchTurn(
+  prior: AgentRunRequest["history"],
+  index: number,
+  represents: string[],
+  covered: Set<number>,
+) {
+  const remaining = new Set(represents);
+  if (remaining.size !== represents.length) return;
+  const owner = prior[index]!.turn;
+  const interim: HistoryEntry[] = [];
+  let first = index;
+  while (remaining.size) {
+    const message = prior[--first];
+    if (!message?.id || covered.has(first)) return;
+    if (remaining.delete(message.id)) continue;
+    if (owner?.kind !== "reply" || !isTurnInterim(message, owner.runId)) return;
+    interim.push(message);
+  }
+  return { first, interim: interim.reverse() };
+}
+
+/** Keep published updates after the cached input. Only progress can repeat narration. */
+function withUpdates(messages: Message[], interim: HistoryEntry[]) {
+  if (!interim.length) return messages;
+  const reply = messages.at(-1)!;
+  if (reply.role !== "assistant") return messages;
+  const spoken: string[] = [];
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const part of message.content) if (part.type === "text") spoken.push(part.text.trim());
+  }
+  // A published progress row can join several consecutive working notes.
+  const narrated = (text: string) =>
+    spoken.some((part, index) => {
+      let end = part.length;
+      if (!text.startsWith(part)) return false;
+      while (end < text.length) {
+        const next = spoken[++index];
+        if (next === undefined || !text.startsWith(`\n\n${next}`, end)) return false;
+        end += 2 + next.length;
+      }
+      return true;
+    });
+  const notes = interim
+    .filter((m) => m.turn?.kind !== "progress" || !narrated(m.content.trim()))
+    .map((m) => m.content);
+  if (!notes.length) return messages;
+  const content = [...reply.content];
+  const text = content.findIndex((part) => part.type === "text");
+  content.splice(text < 0 ? content.length : text, 0, {
+    type: "text",
+    text: `${notes.join("\n\n")}\n\n`,
+  });
+  return [...messages.slice(0, -1), { ...reply, content }];
+}
+
 /**
  * Earlier turns stored as they were sent, by the index of the reply that ended each, with the
- * indexes of the messages it stands for. A turn replays this way only when those messages sit
- * right before its reply, so nothing sent since is lost or repeated, and every tool it called is
- * still offered under the same name.
+ * indexes of the messages it stands for. Only replay tools still offered under the same name.
+ * Keep the prompt at its original position when other messages separate it from the reply.
  */
 function storedTurns(
   prior: AgentRunRequest["history"],
@@ -294,6 +365,7 @@ function storedTurns(
   deferred: ReadonlySet<string>,
 ) {
   const turns = new Map<number, NonNullable<ReturnType<typeof readTurnTranscript>>>();
+  const positions = new Map(prior.map((message, index) => [message.id, index]));
   const covered = new Set<number>();
   const misses = new Map<number, TurnCacheMiss>();
   for (const [index, entry] of prior.entries()) {
@@ -326,25 +398,47 @@ function storedTurns(
       misses.set(index, "tool-unavailable");
       continue;
     }
-    const first = index - turn.represents.length;
-    if (first < 0) {
-      misses.set(index, "history-gap");
-      continue;
-    }
-    const before = prior.slice(first, index);
-    const ids = new Set(turn.represents);
-    if (
-      ids.size !== before.length ||
-      !before.every(
-        (message, offset) => message.id && ids.has(message.id) && !covered.has(first + offset),
-      )
-    ) {
-      misses.set(index, "history-gap");
+    const match = matchTurn(prior, index, turn.represents, covered);
+    if (!match) {
+      // A progress update or system note can land between the prompt and reply.
+      // Only split a plain reply. Moving tool results past an intervening message
+      // would rewrite the cached prefix and could replay much more than the reply.
+      const prompt = turn.prompt;
+      const source = prompt && positions.get(prompt.id);
+      if (
+        !prompt ||
+        source === undefined ||
+        source >= index ||
+        covered.has(source) ||
+        prior[source]?.role !== "user" ||
+        turn.represents.length !== 1 ||
+        turn.represents[0] !== prompt.id ||
+        turn.messages[prompt.at]?.role !== "user" ||
+        !turn.messages.slice(0, prompt.at).every((message) => message.role === "user") ||
+        prompt.at !== turn.messages.length - 2 ||
+        calls.length > 0
+      ) {
+        misses.set(index, "history-gap");
+        continue;
+      }
+      turns.set(source, {
+        ...turn,
+        cache: undefined,
+        messages: turn.messages.slice(0, prompt.at + 1),
+      });
+      turns.set(index, {
+        ...turn,
+        prompt: undefined,
+        messages: turn.messages.slice(prompt.at + 1),
+      });
+      covered.add(source);
+      covered.add(index);
+      if (!turn.cache) misses.set(index, "not-stored");
       continue;
     }
     if (!turn.cache) misses.set(index, "not-stored");
-    for (let at = first; at <= index; at += 1) covered.add(at);
-    turns.set(index, turn);
+    for (let at = match.first; at <= index; at += 1) covered.add(at);
+    turns.set(index, { ...turn, messages: withUpdates(turn.messages, match.interim) });
   }
   return { turns, covered, misses };
 }
@@ -401,8 +495,6 @@ export function toHistory(
       rakazoCreatedAt: m.createdAt,
     };
     const turn = stored.turns.get(index);
-    // The whole turn goes in under its reply, as sent: its prompt with that turn's notes, each
-    // step's calls and results, and the reply.
     if (turn) {
       // The prompt keeps its message's id, so history lookups still list what the person said;
       // the rest of the turn belongs to the reply. Recorded usage measured that turn's whole
