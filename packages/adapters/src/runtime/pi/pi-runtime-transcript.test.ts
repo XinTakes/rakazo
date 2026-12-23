@@ -9,8 +9,8 @@ import {
 } from "../../runs/assembly/run-instructions.prompt.js";
 import {
   historyReplaysOutsideContent,
-  historyToolResults,
   keptTurnTranscript,
+  newestHistoryResults,
 } from "../../runs/turn/tool-step-calls.js";
 import type { TurnDiagnostic } from "../context/turn-cache.js";
 import { turnCacheMiss } from "../context/turn-cache.js";
@@ -327,6 +327,28 @@ describe("Pi turn transcript", () => {
     },
   );
 
+  it.each(["available", "removed", "tool"] as const)(
+    "keeps a queued %s image turn after the reply it saw",
+    async (picture) => {
+      const turns = [
+        { ask: "First", steps: ["Ready."] },
+        {
+          ask: "Inspect",
+          picture,
+          steps: picture === "tool" ? [[{ id: "toolu_image", file: "x" }], "Blue."] : ["Blue."],
+        },
+        { ask: "Next", steps: ["Done."] },
+        { ask: "Follow up", steps: ["Ready."] },
+      ];
+      const sequential = await conversation(turns);
+      const queued = await conversation(
+        turns.map((turn, i) => (i === 1 || i === 2 ? { ...turn, queuedBefore: 0 } : turn)),
+      );
+      expect(queued.diagnostics[2]).toMatchObject({ historyPrefix: true, reason: "matched" });
+      expect(queued.bodies.slice(2)).toEqual(sequential.bodies.slice(2));
+    },
+  );
+
   it("replays a queued request that ran after a later arrival", async () => {
     const turns = [
       { ask: "Save a.", steps: [[{ id: "toolu_a", file: "a" }], "Saved a."] },
@@ -393,6 +415,7 @@ describe("Pi turn transcript", () => {
           },
           {
             ask: "Check this.",
+            queuedBefore: 0,
             picture,
             steps: picture === "tool" ? [[{ id: "toolu_shot", file: "x" }], "Blue."] : ["Blue."],
           },
@@ -476,7 +499,7 @@ describe("Pi turn transcript", () => {
       },
     ];
     const fallback = [{ ...history[3]!, segments }];
-    expect(historyToolResults(fallback)).toEqual(["Authorized summary"]);
+    expect([...newestHistoryResults(fallback)]).toEqual(["Authorized summary"]);
     expect(historyReplaysOutsideContent(fallback)).toBe(true);
   });
 
@@ -886,7 +909,7 @@ describe("stored turn safety", () => {
         transcript: turn("fetch_page", "Page text"),
       },
     ];
-    expect(historyToolResults(history)).toEqual(["Page text"]);
+    expect([...newestHistoryResults(history)]).toEqual(["Page text"]);
     expect(historyReplaysOutsideContent(history)).toBe(true);
   });
 
