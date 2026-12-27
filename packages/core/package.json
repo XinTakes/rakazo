@@ -310,6 +310,7 @@
       "development": "./src/composer/send.test-support.ts",
       "default": "./src/composer/send.test-support.ts"
     },
+    "./node/test-model": "./src/node/model.test-support.ts",
     "./test-async": {
       "types": "./src/primitives/async.test-support.ts",
       "development": "./src/primitives/async.test-support.ts",
@@ -324,6 +325,11 @@
       "types": "./src/node/load-root-env.ts",
       "development": "./src/node/load-root-env.ts",
       "default": "./src/node/load-root-env.ts"
+    },
+    "./node/node-process": {
+      "types": "./src/node/node-process.ts",
+      "development": "./src/node/node-process.ts",
+      "default": "./src/node/node-process.ts"
     },
     "./node/shutdown-signals": {
       "types": "./src/node/shutdown-signals.ts",
