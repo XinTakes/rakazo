@@ -48,6 +48,7 @@ import {
 import {
   accountSecurity,
   oidcProofKey,
+  sendVerificationEmailOrWarn,
   sessionForAuthHook,
   signedBearer,
 } from "./account-security.js";
@@ -125,6 +126,7 @@ export interface AuthEnv {
   analytics?: ProductAnalytics;
   partnerProgram?: PartnerProgram;
   passwordAuth?: boolean;
+  passwordHasher?: NonNullable<BetterAuthOptions["emailAndPassword"]>["password"];
   /** Opt-in: rejects new passwords found in Have I Been Pwned. Calls an outside service. */
   breachedPasswordCheck?: boolean;
   oidc?: OidcConfig;
@@ -329,9 +331,8 @@ export function createAuth(prisma: PrismaClient, env: AuthEnv) {
     database: prismaAdapter(prisma, { provider: "postgresql" }),
     emailAndPassword: {
       enabled: env.passwordAuth !== false,
-      // Signup policy is mutable deployment state, so the request hook below
-      // enforces it instead of freezing an environment value at process start.
-      disableSignUp: false,
+      ...(env.passwordHasher ? { password: env.passwordHasher } : {}),
+      disableSignUp: false, // Signup policy is mutable deployment state; enforced in request hook.
       minPasswordLength: MIN_PASSWORD_LENGTH,
       maxPasswordLength: MAX_PASSWORD_LENGTH,
       revokeSessionsOnPasswordReset: true,
@@ -367,9 +368,8 @@ export function createAuth(prisma: PrismaClient, env: AuthEnv) {
               new URL("/sign-in", env.webOrigin).href,
             );
             const locale = await emailLocaleOf({ id: user.id }, request?.headers);
-            await env.email!.send(
-              await verificationEmail(user.email, verificationUrl.href, locale),
-            );
+            const msg = await verificationEmail(user.email, verificationUrl.href, locale);
+            await sendVerificationEmailOrWarn(env.email!, msg, env.onEmailError);
           }
         : undefined,
     },

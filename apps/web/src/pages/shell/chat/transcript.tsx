@@ -6,24 +6,20 @@ import type {
   ComputerReleaseReason,
   LoginFieldInput,
   MessageReaction,
+  PendingVideo,
   ThreadMessage,
 } from "@rakazo/contracts";
 import type { ChildBotBlock, FoldedTranscript } from "@rakazo/core";
 import {
   continuedSenderMessageIds,
   expandPeerReplies,
-  groupVoiceChats,
   isComposingProgress,
   isOwnMessage,
   isPeerReceiptBlocks,
   liveActivityLine,
   otherAuthor,
-  peerExchangeLines,
   projectBotMentions,
   projectMessageReactions,
-  separateAskAnswers,
-  timeSeparatorIds,
-  unreadDividerMessageId,
   voiceChatHoldsMessage,
 } from "@rakazo/core";
 import { modelRetryLabel } from "@rakazo/i18n/run-error";
@@ -46,12 +42,12 @@ import {
 } from "react";
 import { ActiveBotGlyph } from "../../../components/ai/CollaborationMarker";
 import { LazyVoiceChatCard } from "../../../components/call/LazyVoiceChatCard";
+import { PendingVideoCards } from "../../../components/messages/PendingVideoCard";
 import {
   isDetachedRange,
   lastSelectedText,
   quoteDraftForSelection,
 } from "../../../lib/chat/quote-selection";
-import { messageHasVisibleBlocks } from "../../../lib/chat/tool-activity-view";
 import { TRANSCRIPT_CONTENT_PADDING } from "../../../lib/chat/transcript-layout";
 import {
   firstReplyRow,
@@ -70,14 +66,13 @@ import { TimeSeparator, UnreadDivider } from "./chat-context";
 import { helperRowKey } from "./helper-details";
 import type { GalleryImage } from "./image-gallery";
 import { galleryImageKey, ImageGalleryProvider } from "./image-gallery";
-import { isHandoff, messageFrame } from "./message-frame";
+import { isHandoff, messageFrame, stabilizeReactionMaps, useTranscriptRows } from "./message-frame";
 import { MessageReactionChips } from "./message-reaction-chips";
 import { MessageView } from "./message-view";
 import { QuoteSelectionButton } from "./quote-selection-button";
 import { useReplyAnnouncement } from "./use-reply-announcement";
 import { useReplySwipe } from "./use-reply-swipe";
 
-/** Bubbles stop at a readable line length instead of stretching with wide windows. */
 /** Rows drawn in the frame a chat opens; the rest mount right after without blocking input. */
 const FIRST_FRAME_ROWS = 20;
 const PAGE_PREVIEW_SCROLL = "[data-page-preview-scroll]";
@@ -101,6 +96,7 @@ export const Transcript = memo(function Transcript({
   running,
   workingBots,
   workingRoutine,
+  pendingVideos,
   userBubble,
   onCallBack,
   onLoadOlder,
@@ -156,6 +152,7 @@ export const Transcript = memo(function Transcript({
   running: boolean;
   workingBots: GroupAvatarMember[];
   workingRoutine?: string;
+  pendingVideos?: readonly PendingVideo[];
   /** Your bubbles take the bot's color in its own chat. */
   userBubble?: { background: string; foreground: string };
   /** Calls the bot back from a missed call in the transcript. */
@@ -206,6 +203,8 @@ export const Transcript = memo(function Transcript({
   const replySwipe = useReplySwipe(scrollRef, onReply);
   const [nearLatest, setAtEnd] = useState(true);
   const atEnd = nearLatest && !onLoadNewer;
+  const atEndRef = useRef(atEnd);
+  atEndRef.current = atEnd;
   const following = useRef(true);
   // The messages loaded when the reader last sent: following stops at the first reply row after them.
   const messagesBeforeReply = useRef<ReadonlySet<string> | null>(null);
@@ -319,60 +318,55 @@ export const Transcript = memo(function Transcript({
     },
     [onJumpToMessage],
   );
-  const reactionView = useMemo(() => projectMessageReactions(pageView.visibleMessages), [pageView]);
-  const committedSeparateAnswers = useRef<ReturnType<typeof separateAskAnswers>>(new Map());
-  const separateAnswers = useMemo(() => {
-    const next = separateAskAnswers(reactionView.visibleMessages);
-    const prev = committedSeparateAnswers.current;
-    for (const [id, blocks] of next) {
-      const prior = prev.get(id);
-      if (prior && prior.size === blocks.size && [...blocks].every((b) => prior.has(b))) {
-        next.set(id, prior);
-      }
-    }
-    return next;
-  }, [reactionView.visibleMessages]);
+  const committedReactions = useRef(new Map<string, Map<MessageReaction, number>>());
+  const reactionView = useMemo(() => {
+    const view = projectMessageReactions(pageView.visibleMessages);
+    stabilizeReactionMaps(view.reactions, committedReactions.current);
+    return view;
+  }, [pageView]);
   useLayoutEffect(() => {
-    committedSeparateAnswers.current = separateAnswers;
-  }, [separateAnswers]);
-  const { visibleReceipts, items } = useMemo(() => {
-    // A reply made only of quotes has no blocks of its own to show.
-    const shown = (message: ThreadMessage) =>
-      messageHasVisibleBlocks(message.blocks, showToolActivity) || Boolean(message.replyQuotes);
-    const visibleReceipts = reactionView.visibleMessages.filter(shown);
-    const items = groupVoiceChats(reactionView.visibleMessages).filter(
-      (item) => item.kind === "voiceChat" || shown(item.message),
-    );
-    return { visibleReceipts, items };
-  }, [reactionView.visibleMessages, showToolActivity]);
-  const exchanges = peerExchangeLines({ ...transcript, messages: visibleReceipts });
-  const inOwnRow = (message: ThreadMessage) =>
-    !exchanges.lineOf.has(message.id) || exchanges.lines.has(message.id);
-  const shownMessages = visibleReceipts.filter(inOwnRow);
+    committedReactions.current = reactionView.reactions;
+  }, [reactionView]);
   const pointPanel = use(PointPanelContext);
-  const separatorIds = pointPanel ? new Set<string>() : timeSeparatorIds(shownMessages);
-  const unreadDividerId = pointPanel
-    ? null
-    : unreadDividerMessageId(shownMessages, unreadAfterSeq, olderCursor, meId);
+  const { separateAnswers, items, exchanges, separatorIds, unreadDividerId } = useTranscriptRows({
+    visibleMessages: reactionView.visibleMessages,
+    showToolActivity,
+    transcript,
+    hideDividers: Boolean(pointPanel),
+    unreadAfterSeq,
+    olderCursor,
+    meId,
+  });
   // Remounted per chat, so each opened chat paints its latest rows before the full history.
   const [tailOnly, setTailOnly] = useState(true);
   useEffect(() => startTransition(() => setTailOnly(false)), []);
   // A jump needs older rows, and must keep them after it clears its request.
   if (tailOnly && scrollRequest) setTailOnly(false);
   const showTail = tailOnly && !scrollRequest;
-  const exchangeItems = pointPanel
-    ? items.filter((item) =>
-        (item.kind === "voiceChat" ? item.messages : [item.message]).some((message) =>
-          pointPanel.inExchange(message, pointPanel.since),
-        ),
-      )
-    : items.filter((item) => item.kind === "voiceChat" || inOwnRow(item.message));
-  const shownItems = showTail ? exchangeItems.slice(-FIRST_FRAME_ROWS) : exchangeItems;
-  const continuedSenderIds = continuedSenderMessageIds(
-    shownItems,
-    separatorIds,
-    unreadDividerId,
-    (message) => !isHandoff(message),
+  const shownItems = useMemo(() => {
+    const exchangeItems = pointPanel
+      ? items.filter((item) =>
+          (item.kind === "voiceChat" ? item.messages : [item.message]).some((message) =>
+            pointPanel.inExchange(message, pointPanel.since),
+          ),
+        )
+      : items.filter(
+          (item) =>
+            item.kind === "voiceChat" ||
+            !exchanges.lineOf.has(item.message.id) ||
+            exchanges.lines.has(item.message.id),
+        );
+    return showTail ? exchangeItems.slice(-FIRST_FRAME_ROWS) : exchangeItems;
+  }, [items, exchanges, pointPanel, showTail]);
+  const continuedSenderIds = useMemo(
+    () =>
+      continuedSenderMessageIds(
+        shownItems,
+        separatorIds,
+        unreadDividerId,
+        (message) => !isHandoff(message),
+      ),
+    [shownItems, separatorIds, unreadDividerId],
   );
   const activity = liveActivityLine(messages);
   const retrying = activity?.modelRetry;
@@ -664,7 +658,8 @@ export const Transcript = memo(function Transcript({
       if (replyRow && !running) messagesBeforeReply.current = null;
     }
     // Content can grow below a reader who is not following without any scroll event.
-    else if (element) {
+    // If the reader is already away from the end, growing content cannot move them closer.
+    else if (element && atEndRef.current) {
       setAtEnd(transcriptIsNearEnd(element) && !isHeld(element, heldAt.current));
     }
   }, [messages, running, showTail, besideComputer, scrollRef, snapToEnd]);
@@ -944,6 +939,7 @@ export const Transcript = memo(function Transcript({
               </Fragment>
             );
           })}
+          <PendingVideoCards videos={pendingVideos} />
           {running && activity?.quotaRetryAt !== undefined ? (
             <div role="status" className="px-1 text-body text-muted-foreground">
               {activityLine}
