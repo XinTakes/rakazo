@@ -1,3 +1,4 @@
+import { ATTACHMENT_MAX_BYTES } from "@rakazo/contracts";
 import { deferred } from "@rakazo/core/test-async";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -30,7 +31,7 @@ describe("bootstrap upload configuration", () => {
       } as Awaited<ReturnType<typeof rpc.bootstrap>>);
       const { takeInitialBootstrap, getMaxUploadSizeBytes } = await import("./bootstrap");
       await takeInitialBootstrap();
-      expect(getMaxUploadSizeBytes()).toBe(maxUploadSizeBytes ?? 10 * 1024 * 1024);
+      expect(getMaxUploadSizeBytes()).toBe(maxUploadSizeBytes ?? ATTACHMENT_MAX_BYTES);
     },
   );
 });
@@ -294,5 +295,27 @@ describe("returning web users on root", () => {
     await expect(peekInitialBootstrap()).resolves.toBe(initial);
     await expect(takeInitialBootstrap()).resolves.toBe(initial);
     expect(rpc.bootstrap).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("seeding the me query cache from bootstrap", () => {
+  it("seeds spaceQueries(me.userId, null).me without overwriting an existing entry", async () => {
+    vi.stubGlobal("window", { location: { pathname: "/sign-in" } });
+    const me = { userId: "user-seed", labs: [], maxUploadSizeBytes: 1024 };
+    vi.mocked(rpc.bootstrap)
+      .mockReset()
+      .mockResolvedValue({ me } as unknown as Awaited<ReturnType<typeof rpc.bootstrap>>);
+    const { queryClient, spaceQueries } = await import("./query/query");
+    queryClient.clear();
+    const { takeInitialBootstrap, applyAccountCapabilities } = await import("./bootstrap");
+    await takeInitialBootstrap();
+    const key = spaceQueries("user-seed", null).me.queryKey();
+    expect(queryClient.getQueryData(key)).toBe(me);
+
+    const fresher = { ...me, maxUploadSizeBytes: 2048 } as never;
+    queryClient.setQueryData(key, fresher);
+    applyAccountCapabilities(me as never);
+    expect(queryClient.getQueryData(key)).toEqual(fresher);
+    queryClient.clear();
   });
 });
